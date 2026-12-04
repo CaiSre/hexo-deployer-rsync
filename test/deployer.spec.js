@@ -1,6 +1,6 @@
 'use strict';
 
-const { existsSync } = require('node:fs');
+const { existsSync, readFileSync, rmSync } = require('node:fs');
 const { writeFile, mkdir, rm } = require('node:fs/promises');
 const pathFn = require('node:path');
 const { expect } = require('chai');
@@ -186,6 +186,66 @@ describe('deployer', () => {
         expect(existedDuringDeploy).to.be.true;
         expect(existsSync(scriptPath)).to.be.false;
       });
+    });
+
+    [true, false].forEach(posix => {
+      const format = posix ? 'POSIX' : 'batch';
+
+      it(`should escape shell metacharacters in the ${format} askpass script`, () => {
+        const passphrase = 'pa$$w0rd&|<>^%\'quote';
+        let scriptContent;
+
+        fakeHexoSpawn = sinon.fake((command, params, options) => {
+          scriptContent = readFileSync(options.env.SSH_ASKPASS, 'utf8');
+          return Promise.resolve();
+        });
+
+        args = { ...args, passphrase };
+
+        return deployer.__with__({
+          isPosixRsync: () => posix,
+          spawn: fakeHexoSpawn
+        })(() => deployer.call(hexo, args).then(() => {
+          if (posix) {
+            const escaped = passphrase.split('\'').join('\'\\\'\'');
+            expect(scriptContent).to.equal(`#!/bin/sh\nprintf '%s\\n' '${escaped}'\n`);
+          } else {
+            expect(scriptContent).to.equal('@echo pa$$w0rd^&^|^<^>^^%%\'quote\r\n');
+          }
+        }));
+      });
+    });
+
+    it('should use a unique askpass script for every deployment', () => {
+      const scriptPaths = [];
+
+      fakeHexoSpawn = sinon.fake((command, params, options) => {
+        scriptPaths.push(options.env.SSH_ASKPASS);
+        return Promise.resolve();
+      });
+      deployer.__set__('spawn', fakeHexoSpawn);
+
+      args = { ...args, passphrase: 'secret' };
+
+      return deployer
+        .call(hexo, args)
+        .then(() => deployer.call(hexo, args))
+        .then(() => {
+          expect(scriptPaths.length).to.equal(2);
+          expect(scriptPaths[0]).to.not.equal(scriptPaths[1]);
+        });
+    });
+
+    it('should not fail when the askpass script was removed already', () => {
+      fakeHexoSpawn = sinon.fake((command, params, options) => {
+        rmSync(options.env.SSH_ASKPASS, { force: true });
+        return Promise.resolve();
+      });
+      deployer.__set__('spawn', fakeHexoSpawn);
+
+      args = { ...args, passphrase: 'secret' };
+
+      return deployer.call(hexo, args);
     });
 
     it('should not set env when passphrase is missing', () => {
