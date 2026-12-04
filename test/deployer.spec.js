@@ -1,6 +1,7 @@
 'use strict';
 
-const { existsSync, readFileSync, rmSync } = require('node:fs');
+const { existsSync, readFileSync, unlinkSync } = require('node:fs');
+const { spawnSync } = require('node:child_process');
 const { writeFile, mkdir, rm } = require('node:fs/promises');
 const pathFn = require('node:path');
 const { expect } = require('chai');
@@ -18,6 +19,7 @@ describe('deployer', () => {
     const argsDefault = { host: 'example.com', user: 'user', root: '/rootDir' };
 
     const deployer = rewire('../lib/deployer');
+    const itPosix = process.platform === 'win32' ? it.skip : it;
     let fakeHexoSpawn = sinon.fake.resolves();
     deployer.__set__('spawn', fakeHexoSpawn);
 
@@ -166,7 +168,77 @@ describe('deployer', () => {
         expect(spawnOptions.env.SSH_ASKPASS_REQUIRE).to.equal('force');
         expect(spawnOptions.env.SSH_ASKPASS).to.be.a('string').and.not.empty;
         expect(spawnOptions.env.DISPLAY).to.exist;
+        expect(spawnOptions.env.HEXO_RSYNC_PASSPHRASE).to.equal('secret');
         expect(fakeHexoSpawn.args[0][1]).to.not.include('secret');
+      });
+    });
+
+    it('should accept a numeric passphrase', () => {
+      args = { ...args, passphrase: 123456 };
+
+      return deployer.call(hexo, args).finally(() => {
+        expect(fakeHexoSpawn.args[0][2].env.HEXO_RSYNC_PASSPHRASE).to.equal('123456');
+      });
+    });
+
+    it('should reject a passphrase that is neither a string nor a number', () => {
+      args = { ...args, passphrase: true };
+
+      expect(() => deployer.call(hexo, args)).to.throw(/deploy\.passphrase must be a string/);
+      expect(fakeHexoSpawn.callCount).to.equal(0);
+    });
+
+    [true, false].forEach(posix => {
+      const format = posix ? 'POSIX' : 'batch';
+
+      it(`should not write the passphrase into the ${format} askpass script`, () => {
+        const passphrase = 'pa$$w0rd&|<>^%\'quote';
+        let scriptContent, spawnOptions;
+
+        fakeHexoSpawn = sinon.fake((command, params, options) => {
+          scriptContent = readFileSync(options.env.SSH_ASKPASS, 'utf8');
+          spawnOptions = options;
+          return Promise.resolve();
+        });
+
+        args = { ...args, passphrase };
+
+        return deployer.__with__({
+          isPosixRsync: () => posix,
+          spawn: fakeHexoSpawn
+        })(() => deployer.call(hexo, args).then(() => {
+          expect(scriptContent).to.include('HEXO_RSYNC_PASSPHRASE');
+          expect(scriptContent).to.not.include(passphrase);
+          expect(spawnOptions.env.HEXO_RSYNC_PASSPHRASE).to.equal(passphrase);
+        }));
+      });
+    });
+
+    itPosix('askpass script should answer the passphrase prompt and decline a confirmation prompt', () => {
+      const passphrase = 'pa$$w0rd&|<>^%\'quote';
+      let answers;
+
+      fakeHexoSpawn = sinon.fake((command, params, options) => {
+        const run = prompt => {
+          const result = spawnSync(options.env.SSH_ASKPASS, [prompt], { encoding: 'utf8', env: options.env });
+
+          return { status: result.status, stdout: result.stdout };
+        };
+
+        answers = {
+          passphrase: run('Enter passphrase for key \'/tmp/id_ed25519\': '),
+          confirmation: run('Are you sure you want to continue connecting (yes/no)? ')
+        };
+        return Promise.resolve();
+      });
+      deployer.__set__('spawn', fakeHexoSpawn);
+
+      args = { ...args, passphrase };
+
+      return deployer.call(hexo, args).then(() => {
+        expect(answers.passphrase).to.deep.equal({ status: 0, stdout: passphrase + '\n' });
+        expect(answers.confirmation.status).to.not.equal(0);
+        expect(answers.confirmation.stdout).to.equal('');
       });
     });
 
@@ -185,34 +257,6 @@ describe('deployer', () => {
       return deployer.call(hexo, args).finally(() => {
         expect(existedDuringDeploy).to.be.true;
         expect(existsSync(scriptPath)).to.be.false;
-      });
-    });
-
-    [true, false].forEach(posix => {
-      const format = posix ? 'POSIX' : 'batch';
-
-      it(`should escape shell metacharacters in the ${format} askpass script`, () => {
-        const passphrase = 'pa$$w0rd&|<>^%\'quote';
-        let scriptContent;
-
-        fakeHexoSpawn = sinon.fake((command, params, options) => {
-          scriptContent = readFileSync(options.env.SSH_ASKPASS, 'utf8');
-          return Promise.resolve();
-        });
-
-        args = { ...args, passphrase };
-
-        return deployer.__with__({
-          isPosixRsync: () => posix,
-          spawn: fakeHexoSpawn
-        })(() => deployer.call(hexo, args).then(() => {
-          if (posix) {
-            const escaped = passphrase.split('\'').join('\'\\\'\'');
-            expect(scriptContent).to.equal(`#!/bin/sh\nprintf '%s\\n' '${escaped}'\n`);
-          } else {
-            expect(scriptContent).to.equal('@echo pa$$w0rd^&^|^<^>^^%%\'quote\r\n');
-          }
-        }));
       });
     });
 
@@ -238,7 +282,7 @@ describe('deployer', () => {
 
     it('should not fail when the askpass script was removed already', () => {
       fakeHexoSpawn = sinon.fake((command, params, options) => {
-        rmSync(options.env.SSH_ASKPASS, { force: true });
+        unlinkSync(options.env.SSH_ASKPASS);
         return Promise.resolve();
       });
       deployer.__set__('spawn', fakeHexoSpawn);
@@ -246,6 +290,24 @@ describe('deployer', () => {
       args = { ...args, passphrase: 'secret' };
 
       return deployer.call(hexo, args);
+    });
+
+    it('should not create an askpass script when assembling the rsync arguments fails', () => {
+      const createAskpassScript = deployer.__get__('createAskpassScript');
+      let scriptCreated;
+
+      args = { ...args, passphrase: 'secret', args: ['--exclude=foo'] };
+
+      return deployer.__with__({
+        createAskpassScript: posix => {
+          scriptCreated = true;
+          return createAskpassScript(posix);
+        }
+      })(() => {
+        expect(() => deployer.call(hexo, args)).to.throw(TypeError);
+        expect(scriptCreated).to.be.undefined;
+        expect(fakeHexoSpawn.callCount).to.equal(0);
+      });
     });
 
     it('should not set env when passphrase is missing', () => {
